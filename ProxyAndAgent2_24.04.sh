@@ -3,6 +3,7 @@
 # Version 1.1.0 - candidato de laboratorio, instalacion nueva.
 # Conserva los banners ASCII originales y muestra el avance por etapas.
 # No redimensiona discos, no instala Java Gateway y no elimina este script.
+# Dimensionamiento informativo: las desviaciones no bloquean la instalacion.
 set +x
 set -Eeuo pipefail
 umask 077
@@ -257,8 +258,51 @@ resource_inventory() {
   DB_DISK=$(lsblk -sbn -o TYPE,SIZE "${DB_SRC%%\[*}" 2>/dev/null | awk '$1=="disk" && $2>m {m=$2} END {print m+0}' || true)
   ROOT_DISK=${ROOT_DISK:-0}; DB_DISK=${DB_DISK:-0}
   DB_FREE=$(df -B1 --output=avail "$DB_PATH" | tail -1 | tr -d ' ')
+  DB_FS_SIZE=$(df -B1 --output=size "$DB_PATH" | tail -1 | tr -d ' ')
+  collect_resource_observations
+}
+
+# Perfil recomendado, no requisito bloqueante. Recalcular al inicio y al final.
+# MemTotal es RAM utilizable: 7 GiB es la tolerancia del perfil nominal de 8 GiB.
+collect_resource_observations() {
+  RESOURCE_OBSERVATIONS=()
+  if (( CPU < 4 )); then
+    RESOURCE_OBSERVATIONS+=("CPU: $CPU vCPU disponibles; ampliar a 4 vCPU como minimo.")
+  fi
+  if (( RAM_KIB < 7*1024*1024 )); then
+    RESOURCE_OBSERVATIONS+=("RAM: $RAM_KIB KiB utilizables; ampliar la VM a 8 GiB nominales como minimo.")
+  fi
+  if (( RAM_KIB < 4*1024*1024 )); then
+    RESOURCE_OBSERVATIONS+=("RAM critica: inferior a 4 GiB utilizables. Riesgo de OOM o saturacion con el perfil MySQL de 1024M. Redimensionar antes de produccion.")
+  fi
+  if (( DB_DISK == 0 )); then
+    RESOURCE_OBSERVATIONS+=("Disco: no se pudo determinar el disco que respalda MySQL; verificar manualmente el objetivo de 100 GB.")
+  elif (( DB_DISK < 100000000000 )); then
+    RESOURCE_OBSERVATIONS+=("Disco MySQL: $DB_DISK bytes; ampliar a 100 GB como minimo.")
+  fi
+  if (( DB_FS_SIZE < 90000000000 )); then
+    RESOURCE_OBSERVATIONS+=("Filesystem MySQL: $DB_FS_SIZE bytes; revisar capacidad asignada a la particion, LVM o filesystem dedicado. Referencia: 90 GB.")
+  fi
+  if (( DB_FREE < 10*1024*1024*1024 )); then
+    RESOURCE_OBSERVATIONS+=("Espacio libre MySQL: $DB_FREE bytes; inferior a 10 GiB. Riesgo de falta de espacio durante la instalacion u operacion.")
+  fi
   RESOURCE_OK=1
-  (( CPU >= 4 && RAM_KIB >= 7*1024*1024 && DB_DISK >= 100000000000 )) || RESOURCE_OK=0
+  if (( ${#RESOURCE_OBSERVATIONS[@]} > 0 )); then RESOURCE_OK=0; fi
+}
+
+print_resource_summary() {
+  local observation
+  printf '\n%s\n' '--- OBSERVACIONES DE DIMENSIONAMIENTO ---'
+  if (( RESOURCE_OK )); then
+    echo 'Perfil de recursos: CUMPLE los umbrales de referencia.'
+  else
+    echo 'Perfil de recursos: NO CUMPLE - REDIMENSIONAMIENTO / REVISION PENDIENTE.'
+    for observation in "${RESOURCE_OBSERVATIONS[@]}"; do
+      printf '[WARNING] %s\n' "$observation"
+    done
+    echo 'Accion cliente: revisar las observaciones y redimensionar antes de habilitar produccion.'
+    echo 'El instalador no modifica discos, particiones ni volumenes LVM.'
+  fi
 }
 
 check_root_os() {
@@ -286,13 +330,14 @@ check_resources() {
   printf 'CPU: %s vCPU | RAM utilizable: %s KiB | Disco fisico BD: %s bytes\n' "$CPU" "$RAM_KIB" "$DB_DISK"
   lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
   df -hT / "$DB_PATH"
-  # Umbral operativo de seguridad adicional: no aplicar el perfil MySQL en una VM muy pequena.
-  (( RAM_KIB >= 4*1024*1024 )) || die 'RAM utilizable inferior a 4 GiB; perfil MySQL no apto.'
-  (( DB_FREE >= 10*1024*1024*1024 )) || die 'Menos de 10 GiB libres para MySQL; no se instalara.'
+  # Las desviaciones se notifican, sin cancelar ni solicitar confirmacion LAB.
+  # Los fallos reales de APT, MySQL, Zabbix y sus validaciones siguen siendo bloqueantes.
+  local observation
   if (( ! RESOURCE_OK )); then
-    warn 'No cumple el perfil 4 vCPU / 8 GiB RAM nominal / 100 GB disco.'
-    read -r -p 'Continuar SOLO para laboratorio? Escriba LAB: ' answer
-    [[ $answer == LAB ]] || die 'Instalacion cancelada por dimensionamiento.'
+    for observation in "${RESOURCE_OBSERVATIONS[@]}"; do warn "$observation"; done
+    warn 'Se continuara la instalacion. Las observaciones se repetiran en el reporte final.'
+  else
+    status OK 'Perfil de recursos dentro de los umbrales de referencia.'
   fi
 }
 
@@ -516,10 +561,7 @@ final_report() {
     lscpu | grep -E '^(Model name|CPU\(s\)):' || true
     echo 'RAM (objetivo 8 GiB nominal):'; free -h
     printf 'Disco fisico mayor que respalda /: %s bytes\nDisco fisico mayor que respalda MySQL: %s bytes (objetivo >=100 GB decimales)\n' "$ROOT_DISK" "$DB_DISK"
-    if (( RESOURCE_OK )); then echo 'Perfil de recursos: CUMPLE umbrales'; else echo 'Perfil de recursos: NO CUMPLE - LAB'; fi
     echo '--- Discos, particiones y filesystem ---'; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
-    fs_size=$(df -B1 --output=size /var/lib/mysql | tail -1 | tr -d ' ')
-    if (( fs_size < 90000000000 )); then echo 'AVISO: filesystem de MySQL inferior a 90 GB; revise espacio no asignado o discos separados. No se modifica.'; fi
     df -hT / /var/lib/mysql
     if command -v pvs >/dev/null; then echo '--- LVM (solo lectura) ---'; pvs || true; vgs || true; lvs || true; fi
     echo '--- Versiones ---'; dpkg-query -W -f='${Package} ${Version}\n' zabbix-proxy-mysql zabbix-agent2 mysql-server
@@ -533,6 +575,7 @@ final_report() {
     printf 'PSK: archivo %s, permisos %s (valor excluido del informe)\n' "$PSK_FILE" "$(stat -c '%a %U:%G' "$PSK_FILE")"
     echo 'Pendiente en frontend: registrar proxy activo/PSK, asignar host al proxy, asociar template MySQL y validar Latest data.'
     echo 'No se modificaron discos/particiones/LVM. No se instalo Java Gateway.'
+    print_resource_summary
     echo '========================================================'
   } | tee "$REPORT"
   # Marca unicamente tras verificaciones locales. No certifica registro en frontend.
@@ -563,9 +606,14 @@ run_stage 9 Config_agent_mysql
 run_stage 10 Config_zabbix_proxy
 run_stage 11 validate_services
 run_stage 12 final_report
-status OK 'Instalacion LOCAL completada; registro y metricas remotas pendientes en Zabbix Server.'
+if (( RESOURCE_OK )); then
+  status OK 'Instalacion LOCAL completada; registro y metricas remotas pendientes en Zabbix Server.'
+else
+  status OK 'Instalacion LOCAL completada CON OBSERVACIONES de dimensionamiento.'
+  warn 'NO habilitar produccion hasta revisar los recursos. Registro y metricas remotas pendientes.'
+  log "Consulte las observaciones en $REPORT"
+fi
 # La PSK se entrega exclusivamente en la terminal, nunca en el log/reporte.
 printf '\nPSK para registrar el proxy (NO copiar a GitHub ni tickets):\n' > /dev/tty
 cat "$PSK_FILE" > /dev/tty
 printf '\n' > /dev/tty
-
